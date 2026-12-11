@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+#inspired by https://superuser.com/questions/474334/count-of-files-in-each-sub-directories
+
+# lf: for every sub-directory of a directory, list its last modification time, size and number of files.
+#
+#   lf              list the sub-directories of the current directory
+#   lf DIR          list the sub-directories of DIR
+#   lf --version    print the version number and exit (also: -V, -v, --v)
+#
+# This one file is the whole program, and it does not care where it is stored: run it directly,
+# put its folder on your PATH, or link it into a folder that is already on your PATH ("make install").
+# It needs the usual GNU/Linux tools: bash, find, xargs, awk, sort, numfmt.
+#
+# How it works (the original, slower script is kept in old/list_files.sh):
+#   - every file is looked at once (the old version walked the whole tree three times:
+#     du for the total, du again per sub-directory, find|wc per sub-directory),
+#   - no programs are started per sub-directory (was: du, cut, date, find, wc for each one),
+#   - the walk is shared between several finds running in parallel.
+# Set LF_JOBS to change the number of parallel finds (default: 8, or the number of cores if fewer).
+
+#version of this script. Increase it whenever the script is changed.
+version="2.0"
+
+#lf --version (or -V, -v, --v, -version): print the version number and exit, without looking at any directory.
+for arg in "$@"; do
+  case "$arg" in
+    -v|-V|--v|--V|-version|--version)
+      echo "lf $version"
+      exit 0
+      ;;
+  esac
+done
+
+#only change this whenever needed
+col_width=40
+
+#calculate some constants using col_width. Dont change these.
+col_width_first=$col_width
+table_width=$(( 3*col_width + 7 ))
+col_width_2=$(( col_width/2 )) #for last two columns
+
+echo #start with an empty line
+
+#use the current directory if none is given. Only the first argument is used.
+if (( $# > 1 )) ; then
+  echo "WARNING: more than one arguments provided. Accepting only the first."
+fi
+set -- "${1-.}"
+
+#check if directory exists. If not, produce error and exit.
+if [[ ! -d $1 ]] ; then
+  echo "ERROR: Directory $1 does not exist."
+  exit 1
+fi
+
+ncpu=$(nproc)
+jobs=${LF_JOBS:-$(( ncpu < 8 ? ncpu : 8 ))}
+prefix=${1%/}
+LF_TMP=$(mktemp -d) || exit 1
+export LF_TMP
+trap 'rm -rf "$LF_TMP"' EXIT
+cd -- "$1" || exit 1
+
+# The finds report one line per file/directory:  disk blocks, type, hard-link count, device:inode, where it was found.
+# awk adds these up per top-level sub-directory and passes on three kinds of (tab separated) records:
+#   D name mtime                 a sub-directory that gets a row in the table
+#   S name blocks files          disk blocks (512 bytes each) and number of regular files found under "name"
+#   L name blocks dev:inode f    a hard-linked file, kept separate so that its size is only counted once (like du does)
+# "name" is empty for things that only count towards the total (the directory itself and files directly in it).
+
+# Level 0: the directory itself and its immediate entries. Its sub-directories become the first level to walk.
+find . -maxdepth 1 -printf '%b\t%y\t%n\t%D:%i\t%d\t%T@\t%P\n' |
+awk -F'\t' -v level="$LF_TMP/level" '
+  { name = ($5 == 1 && $2 == "d") ? $7 : ""
+    if (name != "") { print "D\t" name "\t" $6; print "./" name > level }
+    if ($2 != "d" && $3 > 1) { print "L\t" name "\t" $1 "\t" $4 "\t" ($2 == "f"); next }
+    b[name] += $1; if ($2 == "f") n[name]++ }
+  END { for (k in b) printf "S\t%s\t%.0f\t%d\n", k, b[k], n[k] }' > "$LF_TMP/out.0"
+
+# The rest of the tree is shared between parallel finds. To have enough pieces to share out, the first few levels
+# are listed one level at a time ("N" lines are the directories of the next level); as soon as a level has plenty
+# of directories (or at level 4), each find walks its share of them all the way down.
+cat > "$LF_TMP/sum.awk" <<'AWK'
+$1 == "N" { print; next }
+{ if ($5 != last) { last = $5; name = substr($5, 3); i = index(name, "/"); if (i) name = substr(name, 1, i-1) }
+  if ($2 != "d" && $3 > 1) { print "L\t" name "\t" $1 "\t" $4 "\t" ($2 == "f"); next }
+  b[name] += $1; if ($2 == "f") n[name]++ }
+END { for (k in b) printf "S\t%s\t%.0f\t%d\n", k, b[k], n[k] }
+AWK
+walk() {
+  if (( LF_LAST )); then
+    find "$@" -mindepth 1 -printf '%b\t%y\t%n\t%D:%i\t%H\n'
+  else
+    find "$@" -mindepth 1 -maxdepth 1 -printf '%b\t%y\t%n\t%D:%i\t%H\n' -type d -printf 'N\t%p\n'
+  fi | awk -F'\t' -f "$LF_TMP/sum.awk" >> "$LF_TMP/out.$LF_LEVEL.$$"
+}
+export -f walk
+
+export LF_LEVEL=0 LF_LAST=0
+while [[ -s $LF_TMP/level ]]; do
+  LF_LEVEL=$(( LF_LEVEL + 1 ))
+  ndirs=$(wc -l < "$LF_TMP/level")
+  if (( ndirs >= jobs*64 || LF_LEVEL >= 4 )); then
+    LF_LAST=1; batch=$(( ndirs / (jobs*8) + 1 ))
+  else
+    batch=$(( ndirs / jobs + 1 ))
+  fi
+  xargs -d '\n' -a "$LF_TMP/level" -P "$jobs" -n "$batch" bash -c 'walk "$@"' _
+  (( LF_LAST )) && break
+  sed -n 's/^N\t//p' "$LF_TMP"/out.$LF_LEVEL.* > "$LF_TMP/level" 2>/dev/null
+done
+
+# Merge everything: one line per sub-directory (path, mtime, bytes, files) and one "TOTAL" line.
+rows=(); total=0
+while IFS=$'\t' read -r dir mtime size nfiles; do
+  if [[ $dir == TOTAL ]]; then total=$size; continue; fi
+  printf -v date_string '%(%m-%d-%Y %H:%M:%S)T' "${mtime%.*}"
+  rows+=("$dir"$'\t'"$date_string"$'\t'"$size"$'\t'"$nfiles")
+done < <(cat "$LF_TMP"/out.* | PREFIX=$prefix awk -F'\t' '
+  $1 == "D" { mt[$2] = $3; next }
+  $1 == "S" { b[$2] += $3; n[$2] += $4; tot += $3; next }
+  $1 == "L" { n[$2] += $5
+              if (!(($2, $4) in seen)) { seen[$2, $4] = 1; b[$2] += $3 }
+              if (!($4 in gseen))      { gseen[$4] = 1;   tot += $3 } }
+  END { for (k in mt) printf "%s/%s\t%s\t%.0f\t%d\n", ENVIRON["PREFIX"], k, mt[k], b[k]*512, n[k]
+        printf "TOTAL\t0\t%.0f\t0\n", tot*512 }' | sort -t$'\t' -k1,1V | numfmt -d$'\t' --field=3 --to=iec)
+
+#check if sub-directories exists. If not, produce error and exit.
+if (( ${#rows[@]} == 0 )) ; then
+  echo "$1 contains no sub-directories."
+  exit 2
+fi
+
+#check if string length of directory names is longer than 40 characters
+chrlen=${#1}
+if (( chrlen > col_width - 20 )); then
+  col_width_first=$(( chrlen + 30 )) #30 is arbitrary. We assume that most directory names are less than 30 characters.
+  table_width=$(( col_width_first + col_width + 2*col_width_2 + 7 )) #since we changed width of first column, now we need to adjust the table_width as well
+fi
+
+printf "Total size: %s\n" "$total"
+printf "Current date and time: %(%m-%d-%Y %H:%M:%S)T\n" -1
+eval printf '_%.0s' {1..$table_width}; printf "\n"
+printf "%-${col_width_first}s| %${col_width}s|  %${col_width_2}s| %${col_width_2}s \n" "Directory" "Date and time of last modification" "Size" "Number of files"
+eval printf "_%.0s" {1..${col_width_first}}; printf "|"; eval printf '_%.0s' {1..$((col_width+1))}; printf "|";
+eval printf '_%.0s' {1..$((col_width_2+2))}; printf "|"; eval printf '_%.0s' {1..$((col_width_2+1))}; printf "\n"
+
+for row in "${rows[@]}"; do
+  IFS=$'\t' read -r dir date_string size_string file_string <<< "$row"
+  printf "%-${col_width_first}.${col_width_first}s| %${col_width}s|  %${col_width_2}s| %${col_width_2}s\n" "$dir" "$date_string" "$size_string" "$file_string"
+done
+
+eval printf '"‾"%.0s' {1..$table_width}; printf "\n" #print overline or "upper-score" heh.
